@@ -1,0 +1,33 @@
+# Variant selection symlink (core/kernel.cxx -> ../variants/<variant>/kernel.cxx)
+core/kernel.cxx
+
+# Objects and executables
+*.o
+*.d
+mh3d.cpu
+mh3d.fpga_emu
+mh3d.fpga_simu
+mh3d.fpga
+
+# FPGA compilation outputs (make report / fpga): reports, projects, bitstreams
+*.a
+*.prj/
+*.so
+*.aoco
+*.aocr
+*.aocx
+*.mon
+*.out
+
+# Slurm compilation jobs (scripts/noctua_submitjob.sh)
+fpga_compile.slurm
+hw_res
+
+# Run outputs (make cleanout / cleanres); published logs live in results/
+*.csv
+*.res
+*.energy
+*.record
+*.usage
+.sanity_check
+nohup_wrapper.log
