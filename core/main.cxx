@@ -391,7 +391,10 @@ static void compute_global_invariants(const vector<vector<vector<sub_domain>>> &
     MPI_Allreduce(local_sums, invariants, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 }
 
-static void check_positivity(const vector<vector<vector<sub_domain>>> &subdomains, int &positivity_fault) {
+static void compute_divergence_and_positivity(const vector<vector<vector<sub_domain>>> &subdomains, double DX, double DY, double DZ, double &max_divB, double &mean_divB, int &positivity_fault) {
+    long double divB_sum = 0.0L;
+    long double c = 0.0L;
+    double local_max_divB = 0.0;
     int local_fault = 0;
 
     for (size_t sd_i = 0; sd_i < NB_SUBDOMAINS_X; ++sd_i) {
@@ -405,19 +408,46 @@ static void check_positivity(const vector<vector<vector<sub_domain>>> &subdomain
         for (size_t cur_j = ghost_size; cur_j < cur.y_stride - ghost_size; ++cur_j) {
         for (size_t cur_k = ghost_size; cur_k < cur.z_stride - ghost_size; ++cur_k) {
             const size_t idx = cur_i * cur.zy_stride + cur_j * cur.z_stride + cur_k;
+
             if (cur.h_rhoE[2*idx] <= 0.0 || cur.h_rhoE[2*idx+1] <= 0.0) local_fault = 1;
+
+            const size_t idx_xp = (cur_i+1) * cur.zy_stride + cur_j * cur.z_stride + cur_k;
+            const size_t idx_xm = (cur_i-1) * cur.zy_stride + cur_j * cur.z_stride + cur_k;
+            const size_t idx_yp = cur_i * cur.zy_stride + (cur_j+1) * cur.z_stride + cur_k;
+            const size_t idx_ym = cur_i * cur.zy_stride + (cur_j-1) * cur.z_stride + cur_k;
+            const size_t idx_zp = cur_i * cur.zy_stride + cur_j * cur.z_stride + (cur_k+1);
+            const size_t idx_zm = cur_i * cur.zy_stride + cur_j * cur.z_stride + (cur_k-1);
+
+            double divB = (cur.h_wBx[2*idx_xp + 1] - cur.h_wBx[2*idx_xm + 1]) / (2.0 * DX) +
+                            (cur.h_ByBz[2*idx_yp] - cur.h_ByBz[2*idx_ym]) / (2.0 * DY) +
+                            (cur.h_ByBz[2*idx_zp + 1] - cur.h_ByBz[2*idx_zm + 1]) / (2.0 * DZ);
+
+                            double abs_divB = std::abs(divB);
+            local_max_divB = std::max(local_max_divB, abs_divB);
+
+            long double y = static_cast<long double>(abs_divB) - c;
+            long double t = divB_sum + y;
+            c = (t - divB_sum) - y;
+            divB_sum = t;
         }}}
     }}}
 
+    MPI_Allreduce(&local_max_divB, &max_divB, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
     MPI_Allreduce(&local_fault, &positivity_fault, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+
+    double local_sum_divB = static_cast<double>(divB_sum);
+    double global_sum_divB = 0.0;
+    MPI_Allreduce(&local_sum_divB, &global_sum_divB, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    mean_divB = global_sum_divB / static_cast<double>(NB_X * NB_Y * NB_Z);
 }
 
-static double verify_state(double initial_invariants[5], const vector<vector<vector<sub_domain>>> &subdomains, const size_t it, const double t) {
+static double verify_state(double initial_invariants[5], const vector<vector<vector<sub_domain>>> &subdomains, const size_t it, const double t, double DX, double DY, double DZ) {
     double current_invariants[5];
     compute_global_invariants(subdomains, current_invariants);
 
+    double max_divB = 0.0, mean_divB = 0.0;
     int pos_fault = 0;
-    check_positivity(subdomains, pos_fault);
+    compute_divergence_and_positivity(subdomains, DX, DY, DZ, max_divB, mean_divB, pos_fault);
 
     if (pos_fault) {
         if (rank == 0) fprintf(stderr, "FATAL: Positivity violation detected (rho <= 0 or E <= 0) at it=%lu, t=%.4e\n", it, t);
@@ -433,6 +463,7 @@ static double verify_state(double initial_invariants[5], const vector<vector<vec
         printf("  -> Mass        : %.7e (Change: %.1e)\n", current_invariants[0], mass_change);
         printf("  -> Total Energy: %.7e (Change: %.1e)\n", current_invariants[1], energy_change);
         printf("  -> Momentum    : Px=%.3e, Py=%.3e, Pz=%.3e\n", current_invariants[2], current_invariants[3], current_invariants[4]);
+        printf("  -> Div(B) Error: L_inf=%.3e, L_1=%.3e\n", max_divB, mean_divB);
 
         return mass_change;
     }
@@ -926,19 +957,13 @@ int main(int argc, char *argv[]) {
         auto device = queue.get_device();
 
         single_device_mode = (nprocs == 1);
-        // Subdomains are distributed round-robin over the ranks (sd_index % nprocs): several per rank is normal.
-        const size_t nb_subdomains = NB_SUBDOMAINS_X * NB_SUBDOMAINS_Y * NB_SUBDOMAINS_Z;
-        if (nb_subdomains < (size_t)nprocs) {
+        if (!single_device_mode && (NB_SUBDOMAINS_X * NB_SUBDOMAINS_Y * NB_SUBDOMAINS_Z != (size_t)nprocs)) {
             if (rank == 0) {
-                fprintf(stderr, "Error: %d MPI ranks for only %lu subdomains (%lux%lux%lu): every rank needs at least one.\n",
-                        nprocs, nb_subdomains, NB_SUBDOMAINS_X, NB_SUBDOMAINS_Y, NB_SUBDOMAINS_Z);
+                fprintf(stderr, "Error: MPI Ranks (%d) does not match Domain Decomposition Geometry (%lux%lux%lu = %lu)\n", 
+                        nprocs, NB_SUBDOMAINS_X, NB_SUBDOMAINS_Y, NB_SUBDOMAINS_Z, NB_SUBDOMAINS_X*NB_SUBDOMAINS_Y*NB_SUBDOMAINS_Z);
                 fprintf(stderr, "Use -j (sdx), -k (sdy) and -l (sdz) to set dimensions.\n");
             }
-            MPI_Abort(MPI_COMM_WORLD, 1);
         }
-        if (nb_subdomains % nprocs != 0 && rank == 0)
-            fprintf(stderr, "Warning: %lu subdomains are not evenly divisible over %d MPI ranks (load imbalance).\n",
-                    nb_subdomains, nprocs);
 
 
         /* Code */
@@ -1276,6 +1301,7 @@ int main(int argc, char *argv[]) {
         double t = 0.0;
         size_t it = 0;
         bool final_it = false;
+        bool bc_exchanged = false; // set when the div(B) check already ran the next exchange
 
         auto is_remote_boundary = [&](size_t i, size_t j, size_t k, BC_side side) -> bool {
             size_t ni = i, nj = j, nk = k;
@@ -1299,16 +1325,22 @@ int main(int argc, char *argv[]) {
             stopwatch sw_total_usage;
 
             sw_total_usage.start();
-
-            const DATATYPE DtDx = Dt_local / DX;
-            const DATATYPE DtDy = Dt_local / DY;
-            const DATATYPE DtDz = Dt_local / DZ;
-
+ 
+            // If max timestep will be reached, round to that exact timestep for the last iteration.
+            const bool last_by_time = (t + Dt_local >= MAX_T);
+            const DATATYPE Dt_step = last_by_time ? DATATYPE(MAX_T - t) : Dt_local;
+            const double t_next = last_by_time ? MAX_T : t + Dt_step;
+ 
+            const DATATYPE DtDx = Dt_step / DX;
+            const DATATYPE DtDy = Dt_step / DY;
+            const DATATYPE DtDz = Dt_step / DZ;
+ 
             Dt_local = LITERAL(1e20); // Reset Dt_local for next Dt computation
             DATATYPE Dt_local_min = Dt_local;
 
             sw_mpi_exchange.start();
-            exchange_bc_separate(subdomains, it, T);
+            if (!bc_exchanged) exchange_bc_separate(subdomains, it, T);
+            bc_exchanged = false;
             T->mpi_exchange = sw_mpi_exchange.stop();
 
 
@@ -1381,7 +1413,7 @@ int main(int argc, char *argv[]) {
             // T->mpi_reduce = 0.0;
 
             if (!(Dt_local > 0.0) || !std::isfinite(Dt_local)) {
-                if (rank == 0) fprintf(stderr, "FATAL: Invalid timestep (Dt=%.4e) at t=%.4e: rho <= 0, p <= 0 or NaN in the state. Simulation collapsed.\n", Dt_local, t);
+                if (rank == 0) fprintf(stderr, "FATAL: Invalid timestep (Dt=%.4e) at t=%.4e: rho <= 0, p <= 0 or NaN in the state. Simulation collapsed.\n", Dt_local, t_next);
                 MPI_Abort(MPI_COMM_WORLD, 1);
             }
 
@@ -1400,10 +1432,10 @@ int main(int argc, char *argv[]) {
             // MPI_Reduce(T, &T_total, sizeof(it_timers_t) / sizeof(double), MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
             // if (rank == 0) *T = T_total;
 
-            bool is_final_iteration = (t + Dt_local > MAX_T) || (it + 1 > MAX_IT);
+            bool is_final_iteration = last_by_time || (it + 1 >= MAX_IT);
             if (rank == 0 && is_final_iteration) clock_gettime(CLOCK_MONOTONIC, &simu_t2);
 
-            bool pull_data = (!disable_write && write_interval && it && (it % write_interval == 0)) || is_final_iteration;
+            bool pull_data = (!disable_write && write_interval && ((it + 1) % write_interval == 0)) || is_final_iteration;
             if (pull_data) {
                 for (auto *cur : local_sds) {
                     queue.memcpy(cur->h_rhoE.data(), cur->d_rhoE, cur->buffer_size_bytes_2vars);
@@ -1413,21 +1445,47 @@ int main(int argc, char *argv[]) {
                     queue.wait();
                 }
                 MPI_Barrier(MPI_COMM_WORLD);
-                ensure_mass_conservation(initial_mass, subdomains, it, t);
-                double current_mass_change = verify_state(initial_invariants, subdomains, it, t);
+                // The div(B) check reads ghost cells that the kernel never writes. Their values (the neighbours'
+                // planes of the new state) come with the next exchange: run it now, the next iteration skips it.
+                it_timers_t T_check{};
+                exchange_bc_separate(subdomains, it + 1, &T_check);
+                bc_exchanged = true;
+                for (auto *cur : local_sds) {
+                    const size_t n[3] = {cur->nb_x, cur->nb_y, cur->nb_z};
+                    for (size_t side = 0; side < 6; ++side) {
+                        const auto bc_side = static_cast<BC_side>(side);
+                        // Same-rank neighbour: the exchange swapped device pointers, its plane is in d_BC
+                        if (!is_remote_boundary(cur->grid_i, cur->grid_j, cur->grid_k, bc_side))
+                            queue.memcpy(cur->h_BC[side].data(), cur->d_BC[side], cur->bc_bytes(bc_side)).wait();
+                        // Copy into the ghost layer the field differenced across this face: Bx, By or Bz
+                        const size_t axis = side / 2, a1 = (axis == 0) ? 1 : 0, a2 = (axis == 2) ? 1 : 2;
+                        size_t ijk[3];
+                        ijk[axis] = (side % 2) ? n[axis] + ghost_size : 0;
+                        for (size_t u = 0; u < n[a1]; ++u) for (size_t v = 0; v < n[a2]; ++v) {
+                            ijk[a1] = u + ghost_size; ijk[a2] = v + ghost_size;
+                            const size_t idx = ijk[0] * cur->zy_stride + ijk[1] * cur->z_stride + ijk[2];
+                            const DATATYPE B = cur->h_BC[side][NBVAR * (u * n[a2] + v) + BX + axis];
+                            if (axis == 0) cur->h_wBx[2*idx + 1] = B;
+                            else if (axis == 1) cur->h_ByBz[2*idx] = B;
+                            else cur->h_ByBz[2*idx + 1] = B;
+                        }
+                    }
+                }
+                ensure_mass_conservation(initial_mass, subdomains, it + 1, t_next);
+                double current_mass_change = verify_state(initial_invariants, subdomains, it + 1, t_next, DX, DY, DZ);
                 if (is_final_iteration) final_mass_change = current_mass_change;
 
 
                 sw_io.start();
-                if (!disable_write) write_results(subdomains, it, t);
+                if (!disable_write) write_results(subdomains, it + 1, t_next);
                 T->file_io = sw_io.stop();
             }
             if (rank == 0) printf("[it=%4lu] hydro_fvm compute time t=%.4e (Dt=%.3e) : %.5f s (%.2f ms, %.0f us, %.0f us, %.0f us, %.2f ms)\n",
-                    it, t, Dt_local, T->total_usage / 1e6, T->host_to_device / 1e3, T->boundaries_y,
+                    it + 1, t_next, Dt_step, T->total_usage / 1e6, T->host_to_device / 1e3, T->boundaries_y,
                     T->boundaries_x, T->total_compute, T->device_to_host / 1e3);
 
 
-            ++it; t += Dt_local; final_it = is_final_iteration;
+            ++it; t = t_next; final_it = is_final_iteration;
         }
 
         // --- CLEANUP ---
